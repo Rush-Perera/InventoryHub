@@ -1,0 +1,91 @@
+@page "/"
+@page "/fetchproducts"
+@inject HttpClient Http
+@implements IDisposable
+@using System.Globalization
+
+<header><div><b class="brand">Inventory<span>Hub</span></b><small>PRODUCT CATALOG</small></div></header>
+<main>
+    <section><h1>Stock overview</h1>
+        <button disabled="@busy" @onclick="Load">@(busy ? "Loading…" : "Refresh stock")</button>
+    </section>
+    @if (error != null)
+    {
+        <p role="alert">@error @(products.Length > 0 ? "Showing the last successful result." : "")</p>
+    }
+    @if (products.Length > 0)
+    {
+        <div class="stats">
+            <article>Units on hand<strong>@products.Sum(p => p.Stock)</strong></article>
+            <article>Inventory value<strong>@Money(products.Sum(p => p.Stock * p.Price))</strong></article>
+            <article>Needs restocking<strong>@products.Count(p => p.Stock <= 5) items</strong></article>
+        </div>
+        <section class="filters">
+            <input type="search" aria-label="Search products" placeholder="Search by name or ID" @bind="term" @bind:event="oninput" />
+            <select aria-label="Category" @bind="category">
+                <option value="">All categories</option>
+                @foreach (var name in products.Select(p => p.Category.Name).Distinct().Order())
+                {
+                    <option>@name</option>
+                }
+            </select>
+            <label><input type="checkbox" @bind="low" /> Stock ≤ 5</label>
+        </section>
+        var rows = Filter().ToArray();
+        <div class="panel">
+        <table>
+            <caption>Products · @rows.Length of @products.Length</caption>
+            <thead><tr><th>Product</th><th>Category</th><th>Unit price</th><th>Units</th><th>Status</th></tr></thead>
+            <tbody>
+            @foreach (var p in rows)
+            {
+                <tr @key="p.Id"><td><b>@p.Name</b> <small>#@p.Id</small></td>
+                <td>@p.Category.Name</td><td>@Money(p.Price)</td><td>@p.Stock</td>
+                <td><span class="@(p.Stock == 0 ? "empty" : p.Stock <= 5 ? "low" : "ok")">@(p.Stock == 0 ? "Out of stock" : p.Stock <= 5 ? "Low stock" : "In stock")</span></td></tr>
+            }
+            </tbody>
+        </table>
+        @if (rows.Length == 0) { <p>No matches. Try another search or filter.</p> }
+        </div>
+    }
+    else if (!busy && error == null) { <p>No products in the catalog.</p> }
+</main>
+
+@code {
+    private Product[] products = [];
+    private string term = "", category = "";
+    private bool busy, low;
+    private string? error;
+    private readonly CancellationTokenSource lifetime = new();
+    private static string Money(decimal value) => value.ToString("C", CultureInfo.GetCultureInfo("en-US"));
+    private IEnumerable<Product> Filter() => products.Where(p =>
+        (!low || p.Stock <= 5) && (category == "" || p.Category.Name == category)
+        && (p.Name.Contains(term.Trim(), StringComparison.OrdinalIgnoreCase) || p.Id.ToString().Contains(term.Trim())));
+
+    protected override Task OnInitializedAsync() => Load();
+
+    private async Task Load()
+    {
+        if (busy) return;
+        busy = true;
+        error = null;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        try
+        {
+            var data = await Http.GetFromJsonAsync<Product[]>("api/productlist", timeout.Token);
+            if (data == null || data.Any(p => p == null || !p.IsValid()) ||
+                data.Select(p => p.Id).Distinct().Count() != data.Length)
+                throw new System.Text.Json.JsonException();
+            products = data;
+        }
+        catch (OperationCanceledException)
+        {
+            if (!lifetime.IsCancellationRequested) error = "Request timed out. Refresh to retry.";
+        }
+        catch (HttpRequestException) { error = "Cannot reach the inventory API. Refresh to retry."; }
+        catch (System.Text.Json.JsonException) { error = "Invalid product data. Refresh to retry."; }
+        finally { busy = false; }
+    }
+    public void Dispose() { lifetime.Cancel(); lifetime.Dispose(); }
+}
